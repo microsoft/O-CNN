@@ -329,3 +329,110 @@ TEST_F(OctreeTest, TestOctreeTrim) {
     }
   }
 }
+
+TEST_F(OctreeTest, TestOctreeBuildRadixAndSignals) {
+  // Exercise the radix sort path (npt >= 512), single-bucket pass skipping,
+  // tie-breaking stability on duplicate voxels (opposite normals cancel so the
+  // first point's normal is chosen), multi-channel features, labels, and
+  // direct feature serialization (including save_pts and key2xyz).
+  const int npt = 1024;
+  vector<float> pts(3 * npt);
+  vector<float> normals(3 * npt);
+  vector<float> features(2 * npt);
+  vector<float> labels(npt);
+
+  for (int i = 0; i < npt; ++i) {
+    if (i == 0 || i == 1) {
+      // Two points in the exact same finest voxel with opposite normals;
+      // stable sorting must preserve index 0 before index 1 so fallback picks
+      // index 0's normal (+1, 0, 0).
+      pts[3 * i + 0] = 0.01f;
+      pts[3 * i + 1] = 0.01f;
+      pts[3 * i + 2] = 0.01f;
+      normals[3 * i + 0] = (i == 0) ? 1.0f : -1.0f;
+      normals[3 * i + 1] = 0.0f;
+      normals[3 * i + 2] = 0.0f;
+      features[2 * i + 0] = static_cast<float>(i + 1);
+      features[2 * i + 1] = -static_cast<float>(i + 1);
+      labels[i] = 3.0f;
+    } else {
+      // Spread points across octants so multiple radix passes execute,
+      // while testing both odd (depth=5 -> 2 passes, depth=6 -> 3 passes)
+      // and even pass counts.
+      int gx = 2 + (i * 37) % 60;
+      int gy = 2 + (i * 73) % 60;
+      int gz = 2 + (i * 19) % 60;
+      pts[3 * i + 0] = (static_cast<float>(gx) + 0.25f) * (2.0f / 64.0f);
+      pts[3 * i + 1] = (static_cast<float>(gy) + 0.25f) * (2.0f / 64.0f);
+      pts[3 * i + 2] = (static_cast<float>(gz) + 0.25f) * (2.0f / 64.0f);
+      normals[3 * i + 0] = 0.0f;
+      normals[3 * i + 1] = 1.0f;
+      normals[3 * i + 2] = 0.0f;
+      features[2 * i + 0] = 2.0f;
+      features[2 * i + 1] = -4.0f;
+      labels[i] = static_cast<float>(i % 5);
+    }
+  }
+  points.set_points(pts, normals, features, labels);
+
+  const float bbmin[] = { 0.0f, 0.0f, 0.0f };
+  const float bbmax[] = { 2.0f, 2.0f, 2.0f };
+  for (int depth : {5, 6}) {
+    OctreeInfo info;
+    info.initialize(depth, 2, true, true, true, false, 4, 2.0f, 0.1f, false,
+                    false, true, points);
+    info.set_bbox(bbmin, bbmax);
+
+    Octree oct;
+    oct.build(info, points);
+
+    const int nnum_d = oct.info().node_num(depth);
+    ASSERT_GT(nnum_d, 8);
+    // Keys at finest depth must be strictly increasing.
+    const uintk* key_d = oct.key_cpu(depth);
+    for (int i = 1; i < nnum_d; ++i) {
+      EXPECT_GT(key_d[i], key_d[i - 1]);
+    }
+    // Node 0 contains points 0 and 1 (key 0); stable tie-break must pick point 0's normal (+1, 0, 0).
+    const float* feat_d = oct.feature_cpu(depth);
+    EXPECT_NEAR(feat_d[0 * nnum_d + 0], 1.0f, 1e-5f);
+    EXPECT_NEAR(feat_d[1 * nnum_d + 0], 0.0f, 1e-5f);
+    EXPECT_NEAR(feat_d[2 * nnum_d + 0], 0.0f, 1e-5f);
+    // Features channel 0 average of {1, 2} = 1.5; channel 1 average of {-1, -2} = -1.5.
+    EXPECT_NEAR(feat_d[4 * nnum_d + 0], 1.5f, 1e-4f);
+    EXPECT_NEAR(feat_d[5 * nnum_d + 0], -1.5f, 1e-4f);
+    // Label of node 0 must be 3.0f.
+    EXPECT_EQ(oct.label_cpu(depth)[0], 3.0f);
+    // save_pts channels (6, 7, 8) at node 0 must equal scaled point coord (~0.01 * 2^(depth-1)).
+    const float expected_pt = 0.01f * static_cast<float>(1 << depth) / 2.0f;
+    EXPECT_NEAR(feat_d[6 * nnum_d + 0], expected_pt, 1e-4f);
+    EXPECT_NEAR(feat_d[7 * nnum_d + 0], expected_pt, 1e-4f);
+    EXPECT_NEAR(feat_d[8 * nnum_d + 0], expected_pt, 1e-4f);
+  }
+
+  // Test single-bucket skip: all 600 points inside a single small octant
+  // so high radix byte is constant 0 across all points.
+  const int n_cluster = 600;
+  vector<float> c_pts(3 * n_cluster), c_nrm(3 * n_cluster);
+  for (int i = 0; i < n_cluster; ++i) {
+    c_pts[3 * i + 0] = 0.01f * static_cast<float>(i % 7);
+    c_pts[3 * i + 1] = 0.01f * static_cast<float>((i / 7) % 7);
+    c_pts[3 * i + 2] = 0.01f * static_cast<float>((i / 49) % 7);
+    c_nrm[3 * i + 0] = 0.0f;
+    c_nrm[3 * i + 1] = 0.0f;
+    c_nrm[3 * i + 2] = 1.0f;
+  }
+  Points cluster_pts;
+  cluster_pts.set_points(c_pts, c_nrm);
+  OctreeInfo c_info;
+  c_info.initialize(6, 2, false, false, false, false, 4, 2.0f, 0.1f, false,
+                    false, false, cluster_pts);
+  c_info.set_bbox(bbmin, bbmax);
+  Octree c_oct;
+  c_oct.build(c_info, cluster_pts);
+  const int c_nnum = c_oct.info().node_num(6);
+  const uintk* c_keys = c_oct.key_cpu(6);
+  for (int i = 1; i < c_nnum; ++i) {
+    EXPECT_GT(c_keys[i], c_keys[i - 1]);
+  }
+}

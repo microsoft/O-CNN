@@ -173,6 +173,72 @@ void Octree::sort_keys(vector<uintk>& sorted_keys, vector<uintk>& sorted_idx,
     const vector<float>& pts_scaled) {
   int depth_ = oct_info_.depth();
   int npt = pts_scaled.size() / 3;
+  const int kRadixThreshold = 512;
+  if (npt >= kRadixThreshold && depth_ > 0) {
+    sorted_keys.resize(npt);
+    sorted_idx.resize(npt);
+    for (int i = 0; i < npt; ++i) {
+      uintk pt[3], key;
+      for (int j = 0; j < 3; ++j) {
+        pt[j] = static_cast<uintk>(pts_scaled[3 * i + j]);
+      }
+      compute_key(key, pt, depth_);
+      sorted_keys[i] = key;
+      sorted_idx[i] = static_cast<uintk>(i);
+    }
+
+    // Morton keys from compute_key use at most 3 * depth_ low bits. Because
+    // sorted_idx starts strictly ascending (0..npt-1), a stable 8-bit LSD
+    // radix sort produces the exact same (key, idx) ordering as std::sort on
+    // std::pair<uintk, uintk>.
+    const int max_bits = std::min(3 * depth_, static_cast<int>(sizeof(uintk) * 8));
+    const int num_passes = (max_bits + 7) / 8;
+    vector<uintk> tmp_keys(npt), tmp_idx(npt);
+    uintk* src_keys = sorted_keys.data();
+    uintk* src_idx = sorted_idx.data();
+    uintk* dst_keys = tmp_keys.data();
+    uintk* dst_idx = tmp_idx.data();
+    int executed_passes = 0;
+
+    for (int pass = 0; pass < num_passes; ++pass) {
+      const int shift = pass * 8;
+      uint32 counts[256] = { 0 };
+      for (int i = 0; i < npt; ++i) {
+        ++counts[(src_keys[i] >> shift) & 0xffu];
+      }
+
+      bool single_bucket = false;
+      uint32 sum = 0;
+      for (int b = 0; b < 256; ++b) {
+        const uint32 c = counts[b];
+        if (c == static_cast<uint32>(npt)) {
+          single_bucket = true;
+          break;
+        }
+        counts[b] = sum;
+        sum += c;
+      }
+      if (single_bucket) continue;
+
+      for (int i = 0; i < npt; ++i) {
+        const uintk k = src_keys[i];
+        const uint32 pos = counts[(k >> shift) & 0xffu]++;
+        dst_keys[pos] = k;
+        dst_idx[pos] = src_idx[i];
+      }
+
+      std::swap(src_keys, dst_keys);
+      std::swap(src_idx, dst_idx);
+      ++executed_passes;
+    }
+
+    if ((executed_passes & 1) != 0) {
+      sorted_keys.swap(tmp_keys);
+      sorted_idx.swap(tmp_idx);
+    }
+    return;
+  }
+
   vector<std::pair<uintk, uintk>> code;
   code.reserve(npt);
 
@@ -322,29 +388,33 @@ void Octree::calc_signal(const Points& point_cloud, const vector<float>& pts_sca
     const int channel = point_cloud.info().channel(PointsInfo::kNormal);
     avg_normals_[depth].assign(channel * nnum, 0.0f);
 
-    #pragma omp parallel for
-    for (int i = 0; i < nnum; i++) {
-      int t = children[i];
-      if (node_type(t) == kLeaf) continue;
-
+    #pragma omp parallel
+    {
       vector<float> avg_normal(channel, 0.0f);
-      for (uintk j = unique_idx[t]; j < unique_idx[t + 1]; j++) {
-        int h = sorted_idx[j];
-        for (int c = 0; c < channel; ++c) {
-          avg_normal[c] += normals[channel * h + c];
-        }
-      }
+      #pragma omp for
+      for (int i = 0; i < nnum; i++) {
+        int t = children[i];
+        if (node_type(t) == kLeaf) continue;
 
-      float factor = norm2(avg_normal);
-      if (factor < 1.0e-6f) {
-        int h = sorted_idx[unique_idx[t]];
-        for (int c = 0; c < channel; ++c) {
-          avg_normal[c] = normals[channel * h + c];
+        std::fill(avg_normal.begin(), avg_normal.end(), 0.0f);
+        for (uintk j = unique_idx[t]; j < unique_idx[t + 1]; j++) {
+          int h = sorted_idx[j];
+          for (int c = 0; c < channel; ++c) {
+            avg_normal[c] += normals[channel * h + c];
+          }
         }
-        factor = norm2(avg_normal) + ESP;
-      }
-      for (int c = 0; c < channel; ++c) {
-        avg_normals_[depth][c * nnum + i] = avg_normal[c] / factor;
+
+        float factor = norm2(avg_normal);
+        if (factor < 1.0e-6f) {
+          int h = sorted_idx[unique_idx[t]];
+          for (int c = 0; c < channel; ++c) {
+            avg_normal[c] = normals[channel * h + c];
+          }
+          factor = norm2(avg_normal) + ESP;
+        }
+        for (int c = 0; c < channel; ++c) {
+          avg_normals_[depth][c * nnum + i] = avg_normal[c] / factor;
+        }
       }
     }
   }
@@ -353,22 +423,26 @@ void Octree::calc_signal(const Points& point_cloud, const vector<float>& pts_sca
     const int channel = point_cloud.info().channel(PointsInfo::kFeature);
     avg_features_[depth].assign(channel * nnum, 0.0f);
 
-    #pragma omp parallel for
-    for (int i = 0; i < nnum; i++) {
-      int t = children[i];
-      if (node_type(t) == kLeaf) continue;
-
+    #pragma omp parallel
+    {
       vector<float> avg_feature(channel, 0.0f);
-      for (uintk j = unique_idx[t]; j < unique_idx[t + 1]; j++) {
-        int h = sorted_idx[j];
-        for (int c = 0; c < channel; ++c) {
-          avg_feature[c] += features[channel * h + c];
-        }
-      }
+      #pragma omp for
+      for (int i = 0; i < nnum; i++) {
+        int t = children[i];
+        if (node_type(t) == kLeaf) continue;
 
-      float factor = unique_idx[t + 1] - unique_idx[t] + ESP;
-      for (int c = 0; c < channel; ++c) {
-        avg_features_[depth][c * nnum + i] = avg_feature[c] / factor;
+        std::fill(avg_feature.begin(), avg_feature.end(), 0.0f);
+        for (uintk j = unique_idx[t]; j < unique_idx[t + 1]; j++) {
+          int h = sorted_idx[j];
+          for (int c = 0; c < channel; ++c) {
+            avg_feature[c] += features[channel * h + c];
+          }
+        }
+
+        float factor = unique_idx[t + 1] - unique_idx[t] + ESP;
+        for (int c = 0; c < channel; ++c) {
+          avg_features_[depth][c * nnum + i] = avg_feature[c] / factor;
+        }
       }
     }
   }
@@ -379,23 +453,27 @@ void Octree::calc_signal(const Points& point_cloud, const vector<float>& pts_sca
     const int npt = point_cloud.info().pt_num();
     max_label_ = static_cast<int>(*std::max_element(labels, labels + npt)) + 1;
 
-    #pragma omp parallel for
-    for (int i = 0; i < nnum; i++) {
-      int t = children[i];
-      if (node_type(t) == kLeaf) continue;
-
-      int valid_num = 0;
+    #pragma omp parallel
+    {
       vector<int> avg_label(max_label_, 0);
-      for (uintk j = unique_idx[t]; j < unique_idx[t + 1]; j++) {
-        int h = sorted_idx[j];
-        int l = static_cast<int>(labels[h]);
-        if (l < 0) { continue; }  // invalid labels
-        avg_label[l] += 1;
-        valid_num += 1;
-      }
-      if (valid_num > 0) {
-        avg_labels_[depth][i] = static_cast<float>(std::distance(avg_label.begin(),
-                    std::max_element(avg_label.begin(), avg_label.end())));
+      #pragma omp for
+      for (int i = 0; i < nnum; i++) {
+        int t = children[i];
+        if (node_type(t) == kLeaf) continue;
+
+        int valid_num = 0;
+        std::fill(avg_label.begin(), avg_label.end(), 0);
+        for (uintk j = unique_idx[t]; j < unique_idx[t + 1]; j++) {
+          int h = sorted_idx[j];
+          int l = static_cast<int>(labels[h]);
+          if (l < 0) { continue; }  // invalid labels
+          avg_label[l] += 1;
+          valid_num += 1;
+        }
+        if (valid_num > 0) {
+          avg_labels_[depth][i] = static_cast<float>(std::distance(avg_label.begin(),
+                      std::max_element(avg_label.begin(), avg_label.end())));
+        }
       }
     }
   }
@@ -501,11 +579,16 @@ void Octree::calc_signal(const bool calc_normal_err, const bool calc_dist_err) {
     if (calc_normal_err) normal_err_d.assign(nnum_d, 1.0e20f);   // !!! initialized
     if (calc_dist_err) distance_err_d.assign(nnum_d, 1.0e20f);   // !!! as 1.0e20f
 
+    vector<float> n_avg(channel_normal, 0.0f);
+    vector<float> pt_avg(channel_pt, 0.0f);
+    vector<float> f_avg(channel_feature, 0.0f);
+    vector<int> l_avg(has_label ? max_label_ : 0, 0);
+
     for (int i = 0; i < nnum_d; ++i) {
       if (node_type(children_d[i]) == kLeaf) continue;
 
-      vector<float> n_avg(channel_normal, 0.0f);
       if (has_normal) {
+        std::fill(n_avg.begin(), n_avg.end(), 0.0f);
         for (int j = didx_d[i]; j < didx_d[i] + dnum_d[i]; ++j) {
           if (node_type(children_depth[j]) == kLeaf) continue;
           for (int c = 0; c < channel_normal; ++c) {
@@ -535,8 +618,8 @@ void Octree::calc_signal(const bool calc_normal_err, const bool calc_dist_err) {
         if (node_type(children_depth[j]) != kLeaf) count += 1.0f;
       }
 
-      vector<float> pt_avg(channel_pt, 0.0f);
       if (has_pt) {
+        std::fill(pt_avg.begin(), pt_avg.end(), 0.0f);
         for (int j = didx_d[i]; j < didx_d[i] + dnum_d[i]; ++j) {
           if (node_type(children_depth[j]) == kLeaf) continue;
           for (int c = 0; c < channel_pt; ++c) {
@@ -550,8 +633,8 @@ void Octree::calc_signal(const bool calc_normal_err, const bool calc_dist_err) {
         }
       }
 
-      vector<float> f_avg(channel_feature, 0.0f);
       if (has_feature) {
+        std::fill(f_avg.begin(), f_avg.end(), 0.0f);
         for (int j = didx_d[i]; j < didx_d[i] + dnum_d[i]; ++j) {
           if (node_type(children_depth[j]) == kLeaf) continue;
           for (int c = 0; c < channel_feature; ++c) {
@@ -565,8 +648,8 @@ void Octree::calc_signal(const bool calc_normal_err, const bool calc_dist_err) {
         }
       }
 
-      vector<int> l_avg(max_label_, 0);
       if (has_label) {
+        std::fill(l_avg.begin(), l_avg.end(), 0);
         int valid_num = 0;
         for (int j = didx_d[i]; j < didx_d[i] + dnum_d[i]; ++j) {
           int l = static_cast<int>(label_depth[j]);
@@ -911,19 +994,7 @@ void Octree::serialize() {
   //info_ = reinterpret_cast<OctreeInfo*>(buffer_.data());
   //*info_ = oct_info_;
 
-  // concatenate the avg_normals_, avg_features_, and displacement_ into features
   const int depth = oct_info_.depth();
-  vector<vector<float> > features = avg_normals_;
-  for (int d = 0; d <= depth; ++d) {
-    if (oct_info_.has_displace()) {
-      features[d].insert(features[d].end(), displacement_[d].begin(), displacement_[d].end());
-    }
-    // if there is no features in points, the avg_features_ will also be empty
-    features[d].insert(features[d].end(), avg_features_[d].begin(), avg_features_[d].end());
-    if (oct_info_.save_pts()) {
-      features[d].insert(features[d].end(), avg_pts_[d].begin(), avg_pts_[d].end());
-    }
-  }
 
 #define SERIALIZE_PROPERTY(Dtype, Ptype, Var)                                 \
   do { if (oct_info_.has_property(Ptype)) {                                   \
@@ -939,7 +1010,25 @@ void Octree::serialize() {
     SERIALIZE_PROPERTY(uintk, OctreeInfo::kKey, keys_);
   }
   SERIALIZE_PROPERTY(int, OctreeInfo::kChild, children_);
-  SERIALIZE_PROPERTY(float, OctreeInfo::kFeature, features);
+
+  // Copy avg_normals_, displacement_, avg_features_, and avg_pts_ directly
+  // into buffer_ without cloning an intermediate features vector.
+  if (oct_info_.has_property(OctreeInfo::kFeature)) {
+    float* des = reinterpret_cast<float*>(mutable_ptr_cpu(OctreeInfo::kFeature, 0));
+    const int loc = oct_info_.locations(OctreeInfo::kFeature);
+    const int d_start = (loc == -1) ? 0 : loc;
+    const int d_end = (loc == -1) ? depth : loc;
+    for (int d = d_start; d <= d_end; ++d) {
+      des = std::copy(avg_normals_[d].begin(), avg_normals_[d].end(), des);
+      if (oct_info_.has_displace()) {
+        des = std::copy(displacement_[d].begin(), displacement_[d].end(), des);
+      }
+      des = std::copy(avg_features_[d].begin(), avg_features_[d].end(), des);
+      if (oct_info_.save_pts()) {
+        des = std::copy(avg_pts_[d].begin(), avg_pts_[d].end(), des);
+      }
+    }
+  }
   SERIALIZE_PROPERTY(float, OctreeInfo::kLabel, avg_labels_);
   SERIALIZE_PROPERTY(float, OctreeInfo::kSplit, split_labels_);
 }
